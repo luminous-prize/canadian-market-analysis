@@ -68,7 +68,7 @@ def get_sentiment(text):
     except: return 0.0
 
 #  PROCESSING THE DATAFRAME
-df = pd.read_csv("/Users/utkarshsingh/Documents/canadian-market-analysis/earnings_transcripts.csv")
+df = pd.read_csv("/canadian-market-analysis/earnings_transcripts.csv")
 
 # A. Topic Modeling (On the whole corpus first)
 print("Clustering Topics...")
