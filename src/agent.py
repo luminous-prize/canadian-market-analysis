@@ -10,7 +10,6 @@ from pgvector.psycopg2 import register_vector
 load_dotenv()
 
 # --- CONFIGURATION ---
-OPENROUTER_KEY = "your_openrouter_api_key"
 DB_PARAMS = {
     "host": os.getenv("DB_HOST"),
     "port": int(os.getenv("DB_PORT")),
