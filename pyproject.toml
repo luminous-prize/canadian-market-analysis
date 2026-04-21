@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "canadian-market-analysis"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "bertopic>=0.17",
+    "umap-learn>=0.5",
+    "hdbscan>=0.8.29",
+    "sentence-transformers>=0.4",
+    "transformers>=4.41",
+    "torch>=2.0",
+    "psycopg2-binary>=2.9",
+    "pgvector>=0.2",
+    "pandas>=2.0",
+    "numpy>=1.20",
+    "scikit-learn>=1.0",
+    "scipy>=1.0",
+    "matplotlib>=3.7",
+    "seaborn>=0.12",
+    "fastapi>=0.100",
+    "uvicorn>=0.22",
+    "pydantic>=2.0",
+    "langchain>=0.2",
+    "langgraph>=0.2",
+    "langchain-openai>=0.1",
+    "langchain-text-splitters>=0.0.1",
+    "ollama>=0.1",
+    "python-dotenv>=1.0",
+]

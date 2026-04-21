@@ -3,19 +3,20 @@ analysis.py  —  Canadian Market Earnings Transcript: Insights & Visualizations
 ===============================================================================
 Run AFTER ingestion.py has populated the database.
 
-What this produces (one PNG per analysis, plus a combined HTML report):
+Produces (one PNG per analysis + combined HTML report):
   1.  sentiment_timeline.png       — Quarterly sentiment trend per ticker
   2.  sentiment_heatmap.png        — Ticker × Quarter sentiment heatmap
   3.  sector_sentiment.png         — Average sentiment + volatility by sector
-  4.  topic_drift.png              — Topic distribution drift per ticker over time
+  4.  topic_drift.png              — BERTopic distribution drift per ticker over time
   5.  topic_heatmap.png            — Dominant topic per ticker/quarter heatmap
-  6.  sector_clustering.png        — 2-D UMAP/PCA cluster of tickers by topic vector
+  6.  sector_clustering.png        — 2-D PCA cluster of tickers by topic vector
   7.  sentiment_volatility.png     — Intra-transcript sentiment std (stability)
   8.  bank_comparison.png          — Deep-dive: RY vs TD vs BNS sentiment & topic
-  9.  topic_keywords.png           — LDA top-words bar chart per topic
- 10.  transcript_length_trend.png  — Transcript verbosity over time (proxy for disclosure)
+  9.  topic_keywords.png           — BERTopic top-words bar chart per topic
+ 10.  transcript_length_trend.png  — Transcript verbosity over time
+ 11.  narrative_arc.png            — Intra-call sentiment arc
 
-All charts are saved to ./analysis_output/ and combined into report.html.
+All charts saved to ./analysis_output/ and combined into report.html.
 
 Usage:
   python analysis.py
@@ -68,6 +69,8 @@ SECTOR_COLORS = {
 }
 
 QUARTER_ORDER = ["Q1", "Q2", "Q3", "Q4"]
+VALID_QUARTERS = {"Q1", "Q2", "Q3", "Q4"}
+
 sns.set_theme(style="whitegrid", font_scale=1.05)
 plt.rcParams.update({"figure.dpi": 130, "savefig.bbox": "tight"})
 
@@ -95,20 +98,30 @@ def load_summary(conn) -> pd.DataFrame:
         ORDER BY ticker, year, quarter
     """
     df = pd.read_sql(q, conn)
+
+    # Drop rows with invalid quarter values (e.g. "Unknown" from bad ingestion runs)
+    df = df[df["quarter"].isin(VALID_QUARTERS)].copy()
+
+    # Drop rows with year = 0 (failed year extraction)
+    df = df[df["year"] > 2000].copy()
+
+    if df.empty:
+        return df
+
     df["period"] = df["year"].astype(str) + "-" + df["quarter"]
-    # Sort period correctly
-    df["q_num"] = df["quarter"].str[1].astype(int)
+    df["q_num"]  = df["quarter"].str[1].astype(int)
     df = df.sort_values(["ticker", "year", "q_num"]).drop(columns="q_num")
     return df
 
 
 def load_chunk_sentiments(conn) -> pd.DataFrame:
-    """Load per-chunk sentiment for intra-transcript drift analysis."""
     q = """
         SELECT ticker, year, quarter, sector,
                chunk_index, sentiment_score,
                topic_id, dominant_topic_label, speaker
         FROM transcript_embeddings
+        WHERE quarter IN ('Q1','Q2','Q3','Q4')
+          AND year > 2000
         ORDER BY ticker, year, quarter, chunk_index
     """
     return pd.read_sql(q, conn)
@@ -118,7 +131,6 @@ def load_chunk_sentiments(conn) -> pd.DataFrame:
 # Helper: period sort key
 # ---------------------------------------------------------------------------
 def period_sort_key(p: str) -> tuple:
-    # p like "2024-Q2"
     try:
         y, q = p.split("-")
         return (int(y), int(q[1]))
@@ -130,18 +142,16 @@ def period_sort_key(p: str) -> tuple:
 # 1. Sentiment timeline per ticker
 # ---------------------------------------------------------------------------
 def plot_sentiment_timeline(df: pd.DataFrame):
-    log.info("Plotting sentiment timeline …")
+    log.info("Plotting sentiment timeline ...")
     tickers = sorted(df["ticker"].unique())
-    n = len(tickers)
+    n    = len(tickers)
     cols = 4
     rows = (n + cols - 1) // cols
     fig, axes = plt.subplots(rows, cols, figsize=(cols * 5, rows * 3.5), sharey=True)
     axes = axes.flatten()
 
-    all_periods = sorted(df["period"].unique(), key=period_sort_key)
-
     for i, ticker in enumerate(tickers):
-        ax = axes[i]
+        ax  = axes[i]
         sub = df[df["ticker"] == ticker].copy()
         sub = sub.sort_values("period", key=lambda s: s.map(period_sort_key))
         color = SECTOR_COLORS.get(sub["sector"].iloc[0], "#94a3b8")
@@ -174,7 +184,7 @@ def plot_sentiment_timeline(df: pd.DataFrame):
 # 2. Sentiment heatmap  (ticker × period)
 # ---------------------------------------------------------------------------
 def plot_sentiment_heatmap(df: pd.DataFrame):
-    log.info("Plotting sentiment heatmap …")
+    log.info("Plotting sentiment heatmap ...")
     all_periods = sorted(df["period"].unique(), key=period_sort_key)
     pivot = df.pivot_table(index="ticker", columns="period", values="avg_sentiment")
     pivot = pivot.reindex(columns=all_periods)
@@ -200,10 +210,10 @@ def plot_sentiment_heatmap(df: pd.DataFrame):
 
 
 # ---------------------------------------------------------------------------
-# 3. Sector-level sentiment (mean + volatility)
+# 3. Sector-level sentiment
 # ---------------------------------------------------------------------------
 def plot_sector_sentiment(df: pd.DataFrame):
-    log.info("Plotting sector sentiment …")
+    log.info("Plotting sector sentiment ...")
     sec = (
         df.groupby("sector")
         .agg(
@@ -234,15 +244,11 @@ def plot_sector_sentiment(df: pd.DataFrame):
 
 
 # ---------------------------------------------------------------------------
-# 4. Topic drift (stacked area per ticker)
+# 4. Topic drift (stacked area per ticker)  — BERTopic topic vectors
 # ---------------------------------------------------------------------------
 def plot_topic_drift(df: pd.DataFrame):
-    """
-    Shows how the LDA topic mix changes quarter over quarter for each ticker.
-    topic_vector is a list like [0.12, 0.33, 0.05, ...] per transcript.
-    """
-    log.info("Plotting topic drift …")
-    # Parse topic_vector (stored as postgres array or JSON string)
+    log.info("Plotting topic drift ...")
+
     def parse_tv(tv):
         if tv is None:
             return None
@@ -250,7 +256,10 @@ def plot_topic_drift(df: pd.DataFrame):
             return np.array(tv, dtype=float)
         if isinstance(tv, str):
             cleaned = tv.strip("{}").split(",")
-            return np.array([float(x) for x in cleaned])
+            try:
+                return np.array([float(x) for x in cleaned])
+            except ValueError:
+                return None
         return np.array(tv)
 
     df2 = df.copy()
@@ -260,48 +269,53 @@ def plot_topic_drift(df: pd.DataFrame):
         log.warning("No topic vectors available — skipping topic drift plot.")
         return None
 
-    n_topics = len(df2["tv"].iloc[0])
-    tickers = sorted(df2["ticker"].unique())
-    cols = 4
-    rows = (len(tickers) + cols - 1) // cols
+    # Normalise all vectors to the same length (max across all rows)
+    max_len  = max(len(v) for v in df2["tv"])
+    def pad(v):
+        if len(v) < max_len:
+            v = np.concatenate([v, np.zeros(max_len - len(v))])
+        return v[:max_len]
+    df2["tv"] = df2["tv"].apply(pad)
 
-    cmap = plt.get_cmap("tab10")
-    topic_colors = [cmap(i) for i in range(n_topics)]
+    n_topics = max_len
+    tickers  = sorted(df2["ticker"].unique())
+    cols     = 4
+    rows     = (len(tickers) + cols - 1) // cols
+
+    cmap         = plt.get_cmap("tab10")
+    topic_colors = [cmap(i % 10) for i in range(n_topics)]
 
     fig, axes = plt.subplots(rows, cols, figsize=(cols * 5, rows * 3))
     axes = axes.flatten()
 
     for i, ticker in enumerate(tickers):
-        ax = axes[i]
+        ax  = axes[i]
         sub = df2[df2["ticker"] == ticker].copy()
         sub = sub.sort_values("period", key=lambda s: s.map(period_sort_key))
+        if sub.empty:
+            ax.set_visible(False)
+            continue
         periods = sub["period"].tolist()
-        matrix = np.vstack(sub["tv"].values)  # shape (T, n_topics)
+        matrix  = np.vstack(sub["tv"].values)
 
-        ax.stackplot(
-            range(len(periods)),
-            matrix.T,
-            colors=topic_colors,
-            alpha=0.82,
-        )
+        ax.stackplot(range(len(periods)), matrix.T, colors=topic_colors, alpha=0.82)
         ax.set_xticks(range(len(periods)))
         ax.set_xticklabels(periods, rotation=45, ha="right", fontsize=7)
         ax.set_ylim(0, 1)
         ax.set_title(ticker, fontweight="bold")
         ax.set_ylabel("Topic Weight" if i % cols == 0 else "")
 
-    # shared legend
     legend_patches = [
         mpatches.Patch(color=topic_colors[t], label=f"T{t}")
         for t in range(n_topics)
     ]
-    fig.legend(handles=legend_patches, title="Topics", loc="lower center",
-               ncol=n_topics, bbox_to_anchor=(0.5, -0.02), fontsize=8)
+    fig.legend(handles=legend_patches, title="BERTopic", loc="lower center",
+               ncol=min(n_topics, 10), bbox_to_anchor=(0.5, -0.02), fontsize=8)
 
     for j in range(i + 1, len(axes)):
         axes[j].set_visible(False)
 
-    fig.suptitle("Topic Drift per Ticker over Quarters (Stacked LDA Weights)", fontsize=13, y=1.01)
+    fig.suptitle("BERTopic Drift per Ticker over Quarters (Stacked Topic Weights)", fontsize=13, y=1.01)
     plt.tight_layout()
     path = OUT / "topic_drift.png"
     fig.savefig(path)
@@ -314,25 +328,30 @@ def plot_topic_drift(df: pd.DataFrame):
 # 5. Dominant topic heatmap
 # ---------------------------------------------------------------------------
 def plot_topic_heatmap(df: pd.DataFrame):
-    log.info("Plotting dominant topic heatmap …")
+    log.info("Plotting dominant topic heatmap ...")
     all_periods = sorted(df["period"].unique(), key=period_sort_key)
-    pivot = df.pivot_table(index="ticker", columns="period", values="dominant_topic", aggfunc="first")
-    pivot = pivot.reindex(columns=all_periods)
 
-    n_topics = int(df["dominant_topic"].max()) + 1
-    cmap = plt.get_cmap("tab10", n_topics)
+    # dominant_topic can be -1 (BERTopic outlier) — shift to 0-based for colormap
+    df2 = df.copy()
+    df2["dominant_topic"] = df2["dominant_topic"].fillna(-1).astype(int)
+    min_tid  = int(df2["dominant_topic"].min())
+    df2["topic_shifted"] = df2["dominant_topic"] - min_tid
+
+    pivot    = df2.pivot_table(index="ticker", columns="period", values="topic_shifted", aggfunc="first")
+    pivot    = pivot.reindex(columns=all_periods)
+    n_colors = int(df2["topic_shifted"].max()) + 1
+    cmap     = plt.get_cmap("tab10", n_colors)
 
     fig, ax = plt.subplots(figsize=(max(12, len(all_periods) * 0.9), max(6, len(pivot) * 0.55)))
-    im = ax.imshow(pivot.values, cmap=cmap, vmin=0, vmax=n_topics - 1, aspect="auto")
+    im = ax.imshow(pivot.values, cmap=cmap, vmin=0, vmax=n_colors - 1, aspect="auto")
     ax.set_xticks(range(len(all_periods)))
     ax.set_xticklabels(all_periods, rotation=45, ha="right", fontsize=8)
     ax.set_yticks(range(len(pivot)))
     ax.set_yticklabels(pivot.index.tolist(), fontsize=9)
-    ax.set_title("Dominant LDA Topic per Ticker/Quarter", fontsize=13, pad=10)
+    ax.set_title("Dominant BERTopic per Ticker/Quarter", fontsize=13, pad=10)
 
-    # color bar with topic numbers
-    cbar = fig.colorbar(im, ax=ax, ticks=range(n_topics))
-    cbar.set_label("Topic ID")
+    cbar = fig.colorbar(im, ax=ax, ticks=range(n_colors))
+    cbar.set_label("Topic ID (shifted)")
     plt.tight_layout()
     path = OUT / "topic_heatmap.png"
     fig.savefig(path)
@@ -345,7 +364,7 @@ def plot_topic_heatmap(df: pd.DataFrame):
 # 6. Sector clustering (PCA on avg topic vector per ticker)
 # ---------------------------------------------------------------------------
 def plot_sector_clustering(df: pd.DataFrame):
-    log.info("Plotting sector clustering (PCA) …")
+    log.info("Plotting sector clustering (PCA) ...")
 
     def parse_tv(tv):
         if tv is None:
@@ -354,7 +373,10 @@ def plot_sector_clustering(df: pd.DataFrame):
             return np.array(tv, dtype=float)
         if isinstance(tv, str):
             cleaned = tv.strip("{}").split(",")
-            return np.array([float(x) for x in cleaned])
+            try:
+                return np.array([float(x) for x in cleaned])
+            except ValueError:
+                return None
         return np.array(tv)
 
     df2 = df.copy()
@@ -364,31 +386,39 @@ def plot_sector_clustering(df: pd.DataFrame):
         log.warning("No topic vectors — skipping clustering plot.")
         return None
 
-    # Average topic vector per ticker
+    max_len = max(len(v) for v in df2["tv"])
+    df2["tv"] = df2["tv"].apply(
+        lambda v: np.concatenate([v, np.zeros(max_len - len(v))]) if len(v) < max_len else v[:max_len]
+    )
+
     ticker_vecs = (
         df2.groupby(["ticker", "sector"])["tv"]
         .apply(lambda s: np.mean(np.vstack(s.values), axis=0))
         .reset_index()
     )
-    X = np.vstack(ticker_vecs["tv"].values)
-    X = StandardScaler().fit_transform(X)
+    if len(ticker_vecs) < 3:
+        log.warning("Too few tickers for PCA — skipping clustering plot.")
+        return None
 
-    pca = PCA(n_components=2, random_state=42)
+    X      = np.vstack(ticker_vecs["tv"].values)
+    X      = StandardScaler().fit_transform(X)
+    n_comp = min(2, X.shape[0] - 1, X.shape[1])
+    pca    = PCA(n_components=n_comp, random_state=42)
     coords = pca.fit_transform(X)
     var_exp = pca.explained_variance_ratio_ * 100
 
     fig, ax = plt.subplots(figsize=(9, 7))
-    for _, row in ticker_vecs.iterrows():
+    for idx, row in ticker_vecs.iterrows():
         ticker = row["ticker"]
         sector = row["sector"]
-        idx = ticker_vecs[ticker_vecs["ticker"] == ticker].index[0]
-        color = SECTOR_COLORS.get(sector, "#94a3b8")
-        ax.scatter(coords[idx, 0], coords[idx, 1], color=color, s=220, zorder=3)
-        ax.annotate(ticker, (coords[idx, 0], coords[idx, 1]),
+        color  = SECTOR_COLORS.get(sector, "#94a3b8")
+        x_val  = coords[idx, 0]
+        y_val  = coords[idx, 1] if n_comp > 1 else 0
+        ax.scatter(x_val, y_val, color=color, s=220, zorder=3)
+        ax.annotate(ticker, (x_val, y_val),
                     fontsize=9, fontweight="bold", ha="center", va="bottom",
                     xytext=(0, 6), textcoords="offset points")
 
-    # sector legend
     seen = {}
     for _, row in ticker_vecs.iterrows():
         s = row["sector"]
@@ -397,8 +427,8 @@ def plot_sector_clustering(df: pd.DataFrame):
     ax.legend(handles=list(seen.values()), title="Sector", loc="best", fontsize=8)
 
     ax.set_xlabel(f"PC1 ({var_exp[0]:.1f}% var)", fontsize=10)
-    ax.set_ylabel(f"PC2 ({var_exp[1]:.1f}% var)", fontsize=10)
-    ax.set_title("Ticker Clustering by Avg LDA Topic Vector (PCA)\n"
+    ax.set_ylabel(f"PC2 ({var_exp[1]:.1f}% var)" if n_comp > 1 else "", fontsize=10)
+    ax.set_title("Ticker Clustering by Avg BERTopic Vector (PCA)\n"
                  "Closer = similar discourse themes across all quarters", fontsize=12)
     plt.tight_layout()
     path = OUT / "sector_clustering.png"
@@ -409,10 +439,10 @@ def plot_sector_clustering(df: pd.DataFrame):
 
 
 # ---------------------------------------------------------------------------
-# 7. Sentiment volatility (std dev) — who swings the most?
+# 7. Sentiment volatility
 # ---------------------------------------------------------------------------
 def plot_sentiment_volatility(df: pd.DataFrame):
-    log.info("Plotting sentiment volatility …")
+    log.info("Plotting sentiment volatility ...")
     agg = (
         df.groupby(["ticker", "sector"])
         .agg(
@@ -427,19 +457,16 @@ def plot_sentiment_volatility(df: pd.DataFrame):
 
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
 
-    # cross-quarter std
     axes[0].barh(agg["ticker"], agg["cross_quarter_std"], color=colors, height=0.6)
-    axes[0].set_title("Cross-Quarter Sentiment Std Dev\n(volatile = narrative changes a lot Q-to-Q)", fontsize=10)
+    axes[0].set_title("Cross-Quarter Sentiment Std Dev\n(high = narrative changes a lot Q-to-Q)", fontsize=10)
     axes[0].set_xlabel("Std Dev of avg_sentiment across quarters")
 
-    # intra-transcript std (how divided is a single call)
-    agg2 = agg.sort_values("avg_intra_std", ascending=False)
+    agg2    = agg.sort_values("avg_intra_std", ascending=False)
     colors2 = [SECTOR_COLORS.get(s, "#94a3b8") for s in agg2["sector"]]
     axes[1].barh(agg2["ticker"], agg2["avg_intra_std"], color=colors2, height=0.6)
     axes[1].set_title("Avg Intra-Call Sentiment Std Dev\n(high = mixed signals within a single call)", fontsize=10)
     axes[1].set_xlabel("Mean of per-call sentiment std dev")
 
-    # shared legend
     seen = {}
     for s, c in zip(agg["sector"], colors):
         if s not in seen:
@@ -457,44 +484,39 @@ def plot_sentiment_volatility(df: pd.DataFrame):
 
 
 # ---------------------------------------------------------------------------
-# 8. Bank deep-dive comparison  (RY, TD, BNS)
+# 8. Bank deep-dive
 # ---------------------------------------------------------------------------
 def plot_bank_comparison(df: pd.DataFrame):
-    log.info("Plotting bank comparison …")
-    banks = ["RY", "TD", "BNS"]
+    log.info("Plotting bank comparison ...")
+    banks   = ["RY", "TD", "BNS"]
     bank_df = df[df["ticker"].isin(banks)].copy()
     if bank_df.empty:
         log.warning("No bank data found — skipping bank comparison.")
         return None
 
     bank_df = bank_df.sort_values("period", key=lambda s: s.map(period_sort_key))
-
     fig, axes = plt.subplots(2, 1, figsize=(12, 8), sharex=False)
 
-    # --- Top: sentiment trend
     ax = axes[0]
     for ticker, grp in bank_df.groupby("ticker"):
-        grp = grp.sort_values("period", key=lambda s: s.map(period_sort_key))
+        grp   = grp.sort_values("period", key=lambda s: s.map(period_sort_key))
         color = {"RY": "#1d4ed8", "TD": "#15803d", "BNS": "#b91c1c"}.get(ticker, "gray")
         ax.plot(grp["period"], grp["avg_sentiment"], marker="o", label=ticker, color=color, lw=2)
-        ax.fill_between(
-            grp["period"],
-            grp["avg_sentiment"] - grp["sentiment_std"],
-            grp["avg_sentiment"] + grp["sentiment_std"],
-            alpha=0.12, color=color,
-        )
+        ax.fill_between(grp["period"],
+                        grp["avg_sentiment"] - grp["sentiment_std"],
+                        grp["avg_sentiment"] + grp["sentiment_std"],
+                        alpha=0.12, color=color)
     ax.axhline(0, color="gray", lw=0.8, ls="--")
     ax.set_title("Canadian Big-3 Banks: Sentiment Comparison", fontsize=12)
     ax.set_ylabel("Avg Sentiment Score")
     ax.legend(fontsize=9)
     ax.set_xticklabels(ax.get_xticklabels(), rotation=35, ha="right", fontsize=8)
 
-    # --- Bottom: intra-call volatility (std dev bar chart)
-    ax2 = axes[1]
+    ax2     = axes[1]
     pivoted = bank_df.pivot_table(index="period", columns="ticker", values="sentiment_std")
     pivoted = pivoted.sort_index(key=lambda s: s.map(period_sort_key))
     bank_colors = {"RY": "#1d4ed8", "TD": "#15803d", "BNS": "#b91c1c"}
-    x = np.arange(len(pivoted))
+    x     = np.arange(len(pivoted))
     width = 0.28
     for k, ticker in enumerate(["RY", "TD", "BNS"]):
         if ticker in pivoted.columns:
@@ -515,24 +537,35 @@ def plot_bank_comparison(df: pd.DataFrame):
 
 
 # ---------------------------------------------------------------------------
-# 9. Topic keyword chart  (needs chunk-level data for label lookup)
+# 9. Topic keyword frequency (BERTopic)
 # ---------------------------------------------------------------------------
 def plot_topic_keywords(df: pd.DataFrame):
-    """Plot dominant_topic_label frequency as a proxy for topic importance."""
-    log.info("Plotting topic keyword summary …")
+    log.info("Plotting topic keyword summary ...")
+
+    # Filter out outlier topic label and empty labels
+    valid = df[
+        df["dominant_topic_label"].notna() &
+        (df["dominant_topic_label"] != "outlier") &
+        (df["dominant_topic_label"] != "")
+    ]
+
+    if valid.empty:
+        log.warning("No valid topic labels — skipping topic keywords plot.")
+        return None
+
     label_counts = (
-        df.groupby("dominant_topic_label")["ticker"]
+        valid.groupby("dominant_topic_label")["ticker"]
         .count()
         .reset_index()
         .rename(columns={"ticker": "count"})
         .sort_values("count", ascending=True)
     )
 
-    fig, ax = plt.subplots(figsize=(10, 0.45 * len(label_counts) + 2))
+    fig, ax = plt.subplots(figsize=(10, max(3, 0.45 * len(label_counts) + 2)))
     ax.barh(label_counts["dominant_topic_label"], label_counts["count"],
             color="#6366f1", height=0.6)
     ax.set_xlabel("Number of transcripts where this topic dominates")
-    ax.set_title("Dominant LDA Topic Distribution across All Transcripts", fontsize=12)
+    ax.set_title("Dominant BERTopic Distribution across All Transcripts", fontsize=12)
     plt.tight_layout()
     path = OUT / "topic_keywords.png"
     fig.savefig(path)
@@ -542,10 +575,10 @@ def plot_topic_keywords(df: pd.DataFrame):
 
 
 # ---------------------------------------------------------------------------
-# 10. Transcript length over time  (disclosure verbosity)
+# 10. Transcript length over time
 # ---------------------------------------------------------------------------
 def plot_transcript_length(df: pd.DataFrame):
-    log.info("Plotting transcript length trend …")
+    log.info("Plotting transcript length trend ...")
     df2 = df.copy()
     df2 = df2.sort_values("period", key=lambda s: s.map(period_sort_key))
     agg = (
@@ -556,7 +589,7 @@ def plot_transcript_length(df: pd.DataFrame):
 
     fig, ax = plt.subplots(figsize=(12, 5))
     for sector, grp in agg.groupby("sector"):
-        grp = grp.sort_values("period", key=lambda s: s.map(period_sort_key))
+        grp   = grp.sort_values("period", key=lambda s: s.map(period_sort_key))
         color = SECTOR_COLORS.get(sector, "#94a3b8")
         ax.plot(grp["period"], grp["transcript_len"] / 1000,
                 marker="o", label=sector, color=color, lw=1.8)
@@ -575,38 +608,35 @@ def plot_transcript_length(df: pd.DataFrame):
 
 
 # ---------------------------------------------------------------------------
-# Intra-transcript sentiment drift  (narrative arc within a call)
+# 11. Narrative arc (intra-call sentiment drift)
 # ---------------------------------------------------------------------------
 def plot_narrative_arc(chunk_df: pd.DataFrame):
-    """
-    For a selection of tickers, plot how sentiment evolves across chunk_index
-    within a single transcript — reveals if calls start optimistic and end
-    cautious (common in Q&A), or vice versa.
-    """
-    log.info("Plotting narrative arc (intra-call) …")
+    log.info("Plotting narrative arc (intra-call) ...")
     sample_tickers = ["RY", "SHOP", "SU", "TD"]
     sub = chunk_df[chunk_df["ticker"].isin(sample_tickers)].copy()
     if sub.empty:
         log.warning("No chunk data for narrative arc — skipping.")
         return None
 
-    # Pick most recent quarter per ticker
     sub["period_key"] = sub["year"] * 10 + sub["quarter"].str[1].astype(int)
     latest = sub.groupby("ticker")["period_key"].max().reset_index()
-    sub = sub.merge(latest, on=["ticker", "period_key"])
+    sub    = sub.merge(latest, on=["ticker", "period_key"])
 
-    fig, axes = plt.subplots(1, len(sample_tickers), figsize=(5 * len(sample_tickers), 4), sharey=True)
-    if len(sample_tickers) == 1:
+    present = [t for t in sample_tickers if t in sub["ticker"].values]
+    if not present:
+        return None
+
+    fig, axes = plt.subplots(1, len(present), figsize=(5 * len(present), 4), sharey=True)
+    if len(present) == 1:
         axes = [axes]
 
-    for ax, ticker in zip(axes, sample_tickers):
+    for ax, ticker in zip(axes, present):
         t = sub[sub["ticker"] == ticker].sort_values("chunk_index")
         if t.empty:
             ax.set_visible(False)
             continue
-        # rolling mean to smooth
         rolled = t["sentiment_score"].rolling(5, min_periods=1, center=True).mean()
-        color = SECTOR_COLORS.get(t["sector"].iloc[0], "#94a3b8")
+        color  = SECTOR_COLORS.get(t["sector"].iloc[0], "#94a3b8")
         ax.plot(t["chunk_index"], rolled, color=color, lw=2)
         ax.scatter(t["chunk_index"], t["sentiment_score"], color=color, alpha=0.3, s=15)
         ax.axhline(0, color="gray", lw=0.8, ls="--")
@@ -616,8 +646,8 @@ def plot_narrative_arc(chunk_df: pd.DataFrame):
         if ax == axes[0]:
             ax.set_ylabel("FinBERT sentiment")
 
-    fig.suptitle("Intra-Call Narrative Arc: How Sentiment Evolves During the Earnings Call\n"
-                 "(most recent available quarter, 5-chunk rolling mean)", fontsize=11, y=1.01)
+    fig.suptitle("Intra-Call Narrative Arc: Sentiment Evolution During Earnings Call\n"
+                 "(most recent quarter, 5-chunk rolling mean)", fontsize=11, y=1.01)
     plt.tight_layout()
     path = OUT / "narrative_arc.png"
     fig.savefig(path)
@@ -629,25 +659,25 @@ def plot_narrative_arc(chunk_df: pd.DataFrame):
 # ---------------------------------------------------------------------------
 # HTML report
 # ---------------------------------------------------------------------------
-def build_html_report(image_paths: list[Path]):
-    sections = []
+def build_html_report(image_paths: list):
     titles = {
-        "sentiment_timeline":       "Quarterly Sentiment Trend",
-        "sentiment_heatmap":        "Sentiment Heatmap",
-        "sector_sentiment":         "Sector Sentiment",
-        "topic_drift":              "Topic Drift over Time",
-        "topic_heatmap":            "Dominant Topic Heatmap",
-        "sector_clustering":        "Sector Clustering (PCA)",
-        "sentiment_volatility":     "Sentiment Volatility",
-        "bank_comparison":          "Big-3 Bank Deep-Dive",
-        "topic_keywords":           "Topic Keyword Distribution",
-        "transcript_length_trend":  "Transcript Verbosity Trend",
-        "narrative_arc":            "Intra-Call Narrative Arc",
+        "sentiment_timeline":      "Quarterly Sentiment Trend",
+        "sentiment_heatmap":       "Sentiment Heatmap",
+        "sector_sentiment":        "Sector Sentiment",
+        "topic_drift":             "BERTopic Drift over Time",
+        "topic_heatmap":           "Dominant Topic Heatmap",
+        "sector_clustering":       "Sector Clustering (PCA)",
+        "sentiment_volatility":    "Sentiment Volatility",
+        "bank_comparison":         "Big-3 Bank Deep-Dive",
+        "topic_keywords":          "BERTopic Keyword Distribution",
+        "transcript_length_trend": "Transcript Verbosity Trend",
+        "narrative_arc":           "Intra-Call Narrative Arc",
     }
+    sections = []
     for p in image_paths:
         if p is None:
             continue
-        key = p.stem
+        key   = p.stem
         title = titles.get(key, key.replace("_", " ").title())
         sections.append(f"""
         <section>
@@ -661,16 +691,17 @@ def build_html_report(image_paths: list[Path]):
 <meta charset="UTF-8">
 <title>Canadian Market Earnings Analysis</title>
 <style>
-  body {{ font-family: system-ui, sans-serif; max-width: 1200px; margin: 0 auto; padding: 24px; background: #f8fafc; }}
-  h1   {{ color: #1e293b; border-bottom: 2px solid #3b82f6; padding-bottom: 8px; }}
-  h2   {{ color: #334155; margin-top: 40px; }}
+  body    {{ font-family: system-ui, sans-serif; max-width: 1200px; margin: 0 auto;
+             padding: 24px; background: #f8fafc; }}
+  h1      {{ color: #1e293b; border-bottom: 2px solid #3b82f6; padding-bottom: 8px; }}
+  h2      {{ color: #334155; margin-top: 40px; }}
   section {{ background: white; padding: 16px; border-radius: 8px; margin-bottom: 24px;
              box-shadow: 0 1px 4px rgba(0,0,0,.08); }}
 </style>
 </head>
 <body>
 <h1>🍁 Canadian Market Earnings Transcript — Insights Report</h1>
-<p>All charts derived from FinBERT sentiment scores and LDA topic models fit on the 83-transcript corpus.</p>
+<p>Charts derived from FinBERT sentiment scores and BERTopic topic models.</p>
 {"".join(sections)}
 </body>
 </html>"""
@@ -684,17 +715,17 @@ def build_html_report(image_paths: list[Path]):
 # Main
 # ---------------------------------------------------------------------------
 def main():
-    log.info("Connecting to database …")
+    log.info("Connecting to database ...")
     conn = get_conn()
 
-    log.info("Loading transcript_summary …")
+    log.info("Loading transcript_summary ...")
     df = load_summary(conn)
     if df.empty:
-        log.error("transcript_summary is empty — run ingestion.py first.")
+        log.error("transcript_summary is empty or has no valid rows — run ingestion.py first.")
         sys.exit(1)
     log.info("  %d transcript records loaded.", len(df))
 
-    log.info("Loading chunk-level sentiments …")
+    log.info("Loading chunk-level sentiments ...")
     chunk_df = load_chunk_sentiments(conn)
     conn.close()
 
@@ -713,8 +744,8 @@ def main():
     if not chunk_df.empty:
         paths.append(plot_narrative_arc(chunk_df))
 
-    report = build_html_report([p for p in paths if p])
-    log.info("All done. Open %s in your browser.", report)
+    build_html_report([p for p in paths if p])
+    log.info("All done. Open analysis_output/report.html in your browser.")
 
 
 if __name__ == "__main__":
