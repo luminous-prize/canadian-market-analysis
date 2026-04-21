@@ -1,5 +1,32 @@
 """
 ingestion.py  —  Canadian Market Earnings Transcript Ingester
+=================================================================================
+Topic modelling: LDA → BERTopic
+
+Why BERTopic instead of LDA
+─────────────────────────────
+LDA is a bag-of-words model:
+  • Ignores word order — "credit loss provision" == "provision credit loss"
+  • Forces every document into every topic (soft assignment)
+  • Requires heavy manual stop-word engineering to avoid filler dominance
+  • Unstable on small corpora (<500 docs) — topics shift between runs
+  • Cannot model "we do NOT expect growth" vs "we expect growth"
+
+BERTopic pipeline (what we use here):
+  1. Sentence-Transformers embed each chunk into dense semantic space
+     (we reuse nomic-embed-text vectors already computed for pgvector)
+  2. UMAP reduces dimensionality (768 → 5-D) to make clustering tractable
+  3. HDBSCAN clusters the reduced embeddings — discovers the number of
+     topics automatically; outlier chunks land in topic -1 (not forced)
+  4. c-TF-IDF (class-based TF-IDF) extracts the most discriminative
+     keywords *per cluster*, not per individual document — this is what
+     gives BERTopic its clean, jargon-precise labels
+
+Additional improvements:
+─────────────────────────────────────────
+  • BERTopic model is saved to disk (bertopic_model/) so topic IDs are
+    stable across re-runs; new transcripts use model.transform()
+  • topic_distribution JSONB stores top-5 BERTopic probabilities per chunk
 """
 
 import json
@@ -7,6 +34,8 @@ import logging
 import os
 import re
 import sys
+from collections import defaultdict
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -15,13 +44,13 @@ import psycopg2
 from dotenv import load_dotenv
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pgvector.psycopg2 import register_vector
-from sklearn.decomposition import LatentDirichletAllocation
-from sklearn.feature_extraction.text import CountVectorizer
 from transformers import pipeline
 
 import ollama
 
+# ---------------------------------------------------------------------------
 # Logging
+# ---------------------------------------------------------------------------
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -31,41 +60,38 @@ log = logging.getLogger(__name__)
 
 load_dotenv()
 
+# ---------------------------------------------------------------------------
 # Config
-CSV_PATH = os.getenv("TRANSCRIPT_CSV", "earnings_transcripts.csv")
-N_TOPICS = 8          
-CHUNK_SIZE = 1200 
-CHUNK_OVERLAP = 150
+# ---------------------------------------------------------------------------
+CSV_PATH        = os.getenv("TRANSCRIPT_CSV", "/data/earnings_transcripts.csv")
+CHUNK_SIZE      = 1200
+CHUNK_OVERLAP   = 150
 EMBEDDING_MODEL = "nomic-embed-text"
-FINBERT_MODEL = "ProsusAI/finbert"
+FINBERT_MODEL   = "ProsusAI/finbert"
+BERTOPIC_DIR    = Path("bertopic_model")
+MIN_TOPIC_SIZE = 8
+NR_TOPICS = 10
 
-# Sector mapping  (add tickers as needed)
+# ---------------------------------------------------------------------------
+# Sector mapping
+# ---------------------------------------------------------------------------
 SECTOR_MAP = {
-    "RY": "Banking",
-    "TD": "Banking",
-    "BNS": "Banking",
-    "BMO": "Banking",
-    "CM": "Banking",
-    "NA": "Banking",
-    "ENB": "Energy-Pipelines",
-    "TRP": "Energy-Pipelines",
-    "SU": "Energy-Upstream",
-    "CNQ": "Energy-Upstream",
-    "SHOP": "Technology",
-    "NTR": "Agriculture",
-    "CP": "Transportation",
-    "CN": "Transportation",
-    "WCN": "Waste-Management",
-    "FTS": "Utilities",
-    "BCE": "Telecom",
-    "T": "Telecom",
+    "RY": "Banking",       "TD": "Banking",        "BNS": "Banking",
+    "BMO": "Banking",      "CM": "Banking",         "NA": "Banking",
+    "ENB": "Energy-Pipelines", "TRP": "Energy-Pipelines",
+    "SU": "Energy-Upstream",   "CNQ": "Energy-Upstream",
+    "SHOP": "Technology",  "NTR": "Agriculture",
+    "CP": "Transportation", "CN": "Transportation",
+    "WCN": "Waste-Management", "FTS": "Utilities",
+    "BCE": "Telecom",      "T": "Telecom",
 }
 
-# Human-readable topic label stubs — filled after LDA is fit
 TOPIC_LABELS: dict[int, str] = {}
 
 
+# ---------------------------------------------------------------------------
 # Database helpers
+# ---------------------------------------------------------------------------
 def get_conn():
     return psycopg2.connect(
         host=os.getenv("DB_HOST", "localhost"),
@@ -77,125 +103,115 @@ def get_conn():
 
 
 def setup_db(conn):
-    """Create/migrate all tables."""
     cur = conn.cursor()
     cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
     register_vector(conn)
-    cur.execute("DROP TABLE IF EXISTS transcript_embeddings CASCADE;")
-    cur.execute("DROP TABLE IF EXISTS transcript_summary CASCADE;")
     cur.execute("""
         CREATE TABLE IF NOT EXISTS transcript_embeddings (
-            id              SERIAL PRIMARY KEY,
-            ticker          TEXT        NOT NULL,
-            year            INT         NOT NULL,
-            quarter         TEXT        NOT NULL,
-            sector          TEXT,
-            speaker         TEXT,
-            chunk_index     INT,
-            content         TEXT,
-            sentiment_score FLOAT,
-            topic_id        INT,
-            dominant_topic_label TEXT,
-            topic_distribution   JSONB,
-            embedding       vector(768)
+            id                    SERIAL PRIMARY KEY,
+            ticker                TEXT        NOT NULL,
+            year                  INT         NOT NULL,
+            quarter               TEXT        NOT NULL,
+            sector                TEXT,
+            speaker               TEXT,
+            chunk_index           INT,
+            content               TEXT,
+            sentiment_score       FLOAT,
+            topic_id              INT,
+            dominant_topic_label  TEXT,
+            topic_distribution    JSONB,
+            embedding             vector(768)
         );
     """)
-
     cur.execute("""
         CREATE TABLE IF NOT EXISTS transcript_summary (
-            id              SERIAL PRIMARY KEY,
-            ticker          TEXT        NOT NULL,
-            year            INT         NOT NULL,
-            quarter         TEXT        NOT NULL,
-            sector          TEXT,
-            avg_sentiment   FLOAT,
-            sentiment_std   FLOAT,
-            dominant_topic  INT,
-            dominant_topic_label TEXT,
-            topic_vector    FLOAT[],
-            transcript_len  INT,
-            chunk_count     INT,
+            id                    SERIAL PRIMARY KEY,
+            ticker                TEXT        NOT NULL,
+            year                  INT         NOT NULL,
+            quarter               TEXT        NOT NULL,
+            sector                TEXT,
+            avg_sentiment         FLOAT,
+            sentiment_std         FLOAT,
+            dominant_topic        INT,
+            dominant_topic_label  TEXT,
+            topic_vector          FLOAT[],
+            transcript_len        INT,
+            chunk_count           INT,
             UNIQUE (ticker, year, quarter)
         );
     """)
-
-    # Index for fast ticker+period queries
-    cur.execute("""
-        CREATE INDEX IF NOT EXISTS idx_te_ticker_period
-        ON transcript_embeddings (ticker, year, quarter);
-    """)
-    cur.execute("""
-        CREATE INDEX IF NOT EXISTS idx_ts_ticker
-        ON transcript_summary (ticker);
-    """)
-
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_te_ticker_period ON transcript_embeddings (ticker, year, quarter);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_ts_ticker ON transcript_summary (ticker);")
     conn.commit()
     cur.close()
     log.info("Database schema ready.")
 
 
-# Metadata helpers
+# ---------------------------------------------------------------------------
+# Metadata
+# ---------------------------------------------------------------------------
 def extract_year_quarter(row: pd.Series) -> tuple[int, str]:
-    """Pull year/quarter from CSV columns if present, else parse from title."""
-    year = row.get("year", None)
+    year    = row.get("year", None)
     quarter = row.get("quarter", None)
-
     if pd.notna(year) and pd.notna(quarter):
         return int(year), str(quarter).upper()
-
-    title = row.get("title", "")
+    title  = row.get("title", "")
     year_m = re.search(r"20(\d{2})", title)
-    q_m = re.search(r"Q[1-4]", title, re.IGNORECASE)
+    q_m    = re.search(r"Q[1-4]", title, re.IGNORECASE)
     y = int("20" + year_m.group(1)) if year_m else 0
     q = q_m.group(0).upper() if q_m else "Unknown"
     return y, q
 
 
+# ---------------------------------------------------------------------------
+# Boilerplate cleaner
+# ---------------------------------------------------------------------------
+_BOILERPLATE_RE     = re.compile(r"Our #1 AI Stock Pick.*?30-day money back guarantee\.?", re.DOTALL | re.IGNORECASE)
+_INVESTOR_FOOTER_RE = re.compile(r"Receive real-time insider trading.*$",                  re.DOTALL | re.IGNORECASE)
+_RETURNS_RE         = re.compile(r"Returns since its inception.*$",                        re.DOTALL | re.IGNORECASE)
+
+def clean_transcript(text: str) -> str:
+    text = _BOILERPLATE_RE.sub(" ", text)
+    text = _INVESTOR_FOOTER_RE.sub(" ", text)
+    text = _RETURNS_RE.sub(" ", text)
+    text = re.sub(r"\s{3,}", "  ", text)
+    return text.strip()
+
+
+# ---------------------------------------------------------------------------
 # Speaker-aware chunking
-_SPEAKER_RE = re.compile(
-    r"(?m)^([A-Z][A-Za-z\s\-'\.]{2,40}):\s+"
-)
+# ---------------------------------------------------------------------------
+_SPEAKER_RE = re.compile(r"(?m)^([A-Z][A-Za-z\s\-'\.]{2,40}):\s+")
 
 def split_with_speakers(text: str, splitter: RecursiveCharacterTextSplitter):
-    """
-    First splits on speaker boundaries to preserve who-said-what context,
-    then further splits long blocks with the recursive splitter.
-    Returns list of (speaker_or_None, chunk_text).
-    """
-    # Split on explicit "Name:" speaker patterns
-    parts = _SPEAKER_RE.split(text)
-    # parts alternates: [pre_text, speaker, speech, speaker, speech, ...]
+    parts   = _SPEAKER_RE.split(text)
     results = []
     if parts[0].strip():
-        # text before first speaker
         for sub in splitter.split_text(parts[0]):
             results.append((None, sub))
-
     i = 1
     while i < len(parts) - 1:
         speaker = parts[i].strip()
-        speech = parts[i + 1]
+        speech  = parts[i + 1]
         for sub in splitter.split_text(speech):
             results.append((speaker, sub))
         i += 2
-
-    # fallback: if nothing was parsed return plain chunks
     if not results:
         for sub in splitter.split_text(text):
             results.append((None, sub))
-
     return results
 
 
-# Sentiment  (FinBERT)
+# ---------------------------------------------------------------------------
+# Sentiment (FinBERT)
+# ---------------------------------------------------------------------------
 def build_sentiment_analyzer():
-    log.info("Loading FinBERT …")
+    log.info("Loading FinBERT ...")
     return pipeline("sentiment-analysis", model=FINBERT_MODEL, truncation=True)
-
 
 def score_sentiment(analyzer, text: str) -> float:
     try:
-        result = analyzer(text[:1500], truncation=True)[0]
+        result    = analyzer(text[:1500], truncation=True)[0]
         score_map = {"positive": 1.0, "neutral": 0.0, "negative": -1.0}
         return round(score_map[result["label"]] * result["score"], 4)
     except Exception as exc:
@@ -203,15 +219,59 @@ def score_sentiment(analyzer, text: str) -> float:
         return 0.0
 
 
-# Domain stop words  — earnings-call filler that swamps generic LDA
 # ---------------------------------------------------------------------------
-# These words appear in virtually every transcript and carry no topic signal.
-# They are NOT in sklearn's built-in English stop list, so they must be
-# added explicitly.  The goal: surface terms like "mortgage", "pipeline",
-# "dividend", "credit_loss", "shopify_merchants" instead of "think"/"year".
-EARNINGS_STOP_WORDS = {
-    # Conversational filler
-    "think", "just", "going", "know", "really", "right", "yes", "okay",
+# BERTopic model
+# ---------------------------------------------------------------------------
+def _build_bertopic(chunk_texts: list[str], chunk_embeddings: np.ndarray):
+    """
+    Fit BERTopic on the full chunk corpus using pre-computed embeddings.
+
+    Pipeline:
+      UMAP    — 768-D -> 5-D, cosine metric
+      HDBSCAN — density clustering, auto topic count, outlier class = -1
+      c-TF-IDF — class-level keyword ranking
+      MMR      — keyword diversity without needing to re-embed
+    """
+    from bertopic import BERTopic
+    from bertopic.representation import MaximalMarginalRelevance
+    from umap import UMAP
+    from hdbscan import HDBSCAN
+    from sklearn.feature_extraction.text import CountVectorizer, ENGLISH_STOP_WORDS
+
+    # CRITICAL: start from sklearn full English stop list, then ADD domain words.
+    # Previously we replaced the list entirely, leaving "the","and","to" unfiltered.
+    domain_stops = {
+        "think", "just", "going", "know", "really", "right", "yes", "okay",
+        "sure", "actually", "sort", "kind", "bit", "ll", "ve", "re",
+        "don", "isn", "wasn", "didn", "wouldn", "couldn",
+        "year", "quarter", "annual", "fiscal", "period", "month", "day",
+        "today", "morning", "prior", "current", "previous", "last",
+        "first", "second", "third", "fourth", "half",
+        "2017", "2018", "2019", "2020", "2021", "2022",
+        "2023", "2024", "2025", "2026",
+        "q1", "q2", "q3", "q4",
+        "revenue", "income", "earnings", "results", "performance",
+        "business", "company", "bank", "financial", "basis",
+        "million", "billion", "percent", "number",
+        "forward", "outlook", "guidance", "target", "range",
+        "question", "answer", "operator", "turn", "call", "line",
+        "slide", "page", "note", "noted", "remarks", "prepared",
+        "said", "say", "saying", "talk", "talking", "told",
+        "ask", "asked", "comment", "comments", "color", "context",
+        "thank", "thanks", "welcome", "good", "great", "appreciate",
+        "pleased", "excited", "happy", "strong", "continued", "continue",
+        # Boilerplate that survived cleaning
+        "motley", "fool", "transcript", "affiliates", "recommendations",
+        "forwardlooking", "conference", "statements",
+        "comes", "next", "ending", "december",
+        "also", "well", "look", "looking", "seen", "seeing",
+        "want", "need", "able", "make", "get", "use", "used",
+        "come", "coming", "put", "take", "taking", "given",
+        "new", "time", "way", "point", "lot",        "million", "billion", "percent",
+        "question", "answer", "operator", "turn", "call", "slide",
+        "thank", "thanks", "welcome", "good", "great", "appreciate",
+        "pleased", "excited", "strong", "continued", "continue",
+                "said", "say", "look", "looking", "seen", "seeing",    "think", "just", "going", "know", "really", "right", "yes", "okay",
     "sure", "actually", "basically", "simply", "maybe", "probably",
     "certainly", "obviously", "clearly", "sort", "kind", "bit", "morning","afternoon","evening",
     "ll", "ve", "re", "don", "isn", "wasn", "didn", "wouldn", "couldn", "presentation", "operator", "question", "answer", "call", "line", "queue","presentation", "remarks", "prepared", "slide", "page", "note", "noted","presentation", "remarks", "prepared", "slide", "page", "note", "noted","said", "say", "saying", "talk", "talking", "told", "ask", "asked","comment", "comments", "color", "context", "thank", "thanks","welcome", "good", "great", "appreciate", "pleased", "excited","happy", "strong", "continued", "continue", "continues","presentation contains", "will be available", "replay will be available", "operator instructions", "if you have a question", "please press", "your question will be answered", "we will now take questions", "shopify","companies", "customers", "clients", "users", "merchants", "businesses",
@@ -233,108 +293,95 @@ EARNINGS_STOP_WORDS = {
     "welcome", "good", "great", "appreciate", "pleased", "excited",
     "happy", "strong", "continued", "continue", "continues","francois","bruce","scott","keith","bryan","matthew","stephen","joe","frank","john","michael","susan","david","lisa","tom","andrew","jennifer","chris","patricia","mark","linda","robert",
     # Pronouns / connectives that leak through tokenisation
-    "that", "this", "those", "these", "there", "their", "them",
-    "they", "what", "when", "where", "which", "who", "how","cpkc","zgutowicz","keith creel","francois henri","bruce power","scott smith","montreal","canada","analyst","operator","host","speaker","questioner","unidentified","unknown","banker","executive","representative","speaker1","speaker2","speaker3","speaker4","speaker5","speaker6","speaker7","speaker8","speaker9","speaker10","speaker11","speaker12","speaker13","speaker14","speaker15","speaker16","speaker17","speaker18","speaker19","speaker20","scotiabank",
+    "that", "this", "those", "these", "there", "their", "them","the","and","to","of","in", "we","the motley fool", "motley fool", "fool","the motley","motley","free tools affiliates",
+    "they", "what", "when", "where", "which", "who", "how","cpkc","zgutowicz","keith creel","francois henri","bruce power","scott smith","montreal","canada","analyst","operator","host","speaker","questioner","unidentified","unknown","banker","executive","representative","speaker1","speaker2","speaker3","speaker4","speaker5","speaker6","speaker7","speaker8","speaker9","speaker10","speaker11","speaker12","speaker13","speaker14","speaker15","speaker16","speaker17","speaker18","speaker19","speaker20","scotiabank","next","comes from","from","comes","next comes from","next comes",
     "also", "well", "look", "looking", "seen", "seeing","keith", "bryan", "matthew", "stephen", "scott", "joe", "frank", "john", "michael", "susan", "david", "lisa", "tom", "andrew", "jennifer", "chris", "patricia", "mark", "linda", "robert", "barbara", "kevin", "jason", "nancy", "ryan", "laura", "eric", "sarah", "brian", "kim", "william", "lisa", "keith creel"
-}
+    }
+    combined_stops = list(set(ENGLISH_STOP_WORDS) | domain_stops)
 
-# Boilerplate cleaner  — strips insider-monkey header/footer ad copy
-_BOILERPLATE_RE = re.compile(
-    r"Our #1 AI Stock Pick.*?30-day money back guarantee\.?",
-    re.DOTALL | re.IGNORECASE,
-)
-_INVESTOR_FOOTER_RE = re.compile(
-    r"Receive real-time insider trading.*$",
-    re.DOTALL | re.IGNORECASE,
-)
-_RETURNS_RE = re.compile(
-    r"Returns since its inception.*$",
-    re.DOTALL | re.IGNORECASE,
-)
+    representation_model = MaximalMarginalRelevance(diversity=0.3)
 
-def clean_transcript(text: str) -> str:
-    """Strip ad copy and boilerplate before any NLP."""
-    text = _BOILERPLATE_RE.sub(" ", text)
-    text = _INVESTOR_FOOTER_RE.sub(" ", text)
-    text = _RETURNS_RE.sub(" ", text)
-    # Collapse excessive whitespace
-    text = re.sub(r"\s{3,}", "  ", text)
-    return text.strip()
-
-
-# Topic modeling  (LDA + TF-IDF reweighting on full corpus)
-def build_topic_model(texts: list[str]):
-    """
-    Pipeline:
-      1. Clean boilerplate from each transcript.
-      2. Build a CountVectorizer with sklearn English stop words PLUS our
-         domain stop word list, using bigrams.
-      3. Apply TF-IDF *reweighting* on the count matrix so that words
-         appearing in nearly every document (IDF ≈ 0) get down-weighted
-         even if they survived the stop-word filter.  This is the key fix
-         for generic terms like "growth" that appear in 80/83 docs.
-      4. Feed the reweighted matrix into LDA.
-      5. Label each topic with its top 6 discriminative keywords.
-    """
-    from sklearn.feature_extraction.text import TfidfTransformer
-
-    log.info("Cleaning transcripts …")
-    cleaned = [clean_transcript(t) for t in texts]
-
-    log.info("Fitting LDA with %d topics …", N_TOPICS)
-
-    # Combine sklearn's English list + our domain list
-    combined_stops = list(
-        CountVectorizer(stop_words="english").get_stop_words()
-        | EARNINGS_STOP_WORDS
+    topic_model = BERTopic(
+        umap_model=UMAP(
+            n_neighbors=10,         # tighter local structure for better cluster separation
+            n_components=5,
+            min_dist=0.0,
+            metric="cosine",
+            random_state=42,
+        ),
+        hdbscan_model=HDBSCAN(
+            min_cluster_size=MIN_TOPIC_SIZE,  # 8 — allows small sector-specific clusters
+            min_samples=3,          # lowered: more points treated as core, fewer outliers
+            metric="euclidean",
+            cluster_selection_method="leaf",  # "leaf" finds more fine-grained clusters
+            prediction_data=True,             # than "eom" on small homogeneous corpora
+        ),
+        vectorizer_model=CountVectorizer(
+            stop_words=combined_stops,
+            ngram_range=(1, 3),
+            min_df=3,
+            max_df=0.85,            # kill words appearing in >85% of chunks
+        ),
+        representation_model=representation_model,
+        embedding_model=None,
+        nr_topics=NR_TOPICS,
+        top_n_words=8,
+        calculate_probabilities=True,
+        verbose=True,
     )
 
-    vectorizer = CountVectorizer(
-        stop_words=combined_stops,
-        max_features=4000,
-        min_df=3,          # term must appear in ≥3 transcripts (not just noise)
-        max_df=0.80,       # term must be absent from >20% of docs (kills near-universal words)
-        ngram_range=(1, 2),
-        token_pattern=r"(?u)\b[a-zA-Z][a-zA-Z_]{2,}\b",  # min 3-char tokens, no numbers
+    log.info("Fitting BERTopic on %d chunks ...", len(chunk_texts))
+    chunk_topics, chunk_probs = topic_model.fit_transform(
+        chunk_texts,
+        embeddings=chunk_embeddings,
     )
-    count_matrix = vectorizer.fit_transform(cleaned)
 
-    # TF-IDF reweighting: divides each cell by log(N/df) so rare-but-meaningful
-    # terms score higher than ubiquitous ones that slipped through max_df
-    tfidf_transformer = TfidfTransformer(sublinear_tf=True)
-    tfidf_matrix = tfidf_transformer.fit_transform(count_matrix)
+    # Build labels
+    for tid in topic_model.get_topics():
+        if tid == -1:
+            TOPIC_LABELS[-1] = "outlier"
+            continue
+        words = topic_model.get_topic(tid)
+        TOPIC_LABELS[tid] = " | ".join(w for w, _ in words[:6])
 
-    lda = LatentDirichletAllocation(
-        n_components=N_TOPICS,
-        random_state=42,
-        max_iter=30,
-        learning_method="batch",
-        doc_topic_prior=0.1,    # sparse doc-topic prior → each doc owns fewer topics
-        topic_word_prior=0.01,  # sparse word-topic prior → each topic is more focused
-    )
-    doc_topic = lda.fit_transform(tfidf_matrix)
+    log.info("BERTopic discovered %d topics (+outlier class):", len(TOPIC_LABELS) - 1)
+    arr = np.array(chunk_topics)
+    for tid, label in sorted(TOPIC_LABELS.items()):
+        if tid == -1:
+            continue
+        log.info("  T%3d [%4d chunks]: %s", tid, int((arr == tid).sum()), label)
+    log.info("  Outlier (-1): %d chunks (%.1f%%)",
+             int((arr == -1).sum()), 100 * (arr == -1).sum() / len(arr))
 
-    # Build human-readable topic labels from top 6 keywords
-    feature_names = vectorizer.get_feature_names_out()
-    for tid, topic_vec in enumerate(lda.components_):
-        top_words = [feature_names[i] for i in topic_vec.argsort()[-6:][::-1]]
-        TOPIC_LABELS[tid] = " | ".join(top_words)
-    log.info("Topic keywords:")
-    for tid, label in TOPIC_LABELS.items():
-        log.info("  T%d: %s", tid, label)
+    BERTOPIC_DIR.mkdir(exist_ok=True)
+    topic_model.save(str(BERTOPIC_DIR), serialization="safetensors", save_ctfidf=True)
+    log.info("BERTopic model saved to %s", BERTOPIC_DIR)
 
-    return vectorizer, tfidf_transformer, lda, doc_topic
+    return topic_model, list(chunk_topics), chunk_probs
 
 
-# Helper: transform a single text through vectorizer → tfidf → lda
-def transform_text(text: str, vectorizer, tfidf_transformer, lda) -> list[float]:
-    cleaned = clean_transcript(text)
-    counts = vectorizer.transform([cleaned])
-    tfidf = tfidf_transformer.transform(counts)
-    return lda.transform(tfidf)[0].tolist()
+def load_or_fit_bertopic(chunk_texts: list[str], chunk_embeddings: np.ndarray):
+    """Load saved model if available, otherwise fit from scratch."""
+    from bertopic import BERTopic
+
+    if BERTOPIC_DIR.exists() and any(BERTOPIC_DIR.iterdir()):
+        log.info("Loading existing BERTopic model from %s ...", BERTOPIC_DIR)
+        topic_model = BERTopic.load(str(BERTOPIC_DIR))
+        for tid in topic_model.get_topics():
+            if tid == -1:
+                TOPIC_LABELS[-1] = "outlier"
+                continue
+            words = topic_model.get_topic(tid)
+            TOPIC_LABELS[tid] = " | ".join(w for w, _ in words[:6])
+        chunk_topics, chunk_probs = topic_model.transform(chunk_texts, embeddings=chunk_embeddings)
+        return topic_model, list(chunk_topics), chunk_probs
+
+    return _build_bertopic(chunk_texts, chunk_embeddings)
 
 
-# Embedding  (Ollama)
+# ---------------------------------------------------------------------------
+# Ollama embedding (for pgvector)
+# ---------------------------------------------------------------------------
 def embed(text: str) -> Optional[list[float]]:
     try:
         resp = ollama.embeddings(model=EMBEDDING_MODEL, prompt=text)
@@ -344,7 +391,9 @@ def embed(text: str) -> Optional[list[float]]:
         return None
 
 
-# Already-ingested check
+# ---------------------------------------------------------------------------
+# Idempotency check
+# ---------------------------------------------------------------------------
 def already_ingested(conn, ticker: str, year: int, quarter: str) -> bool:
     cur = conn.cursor()
     cur.execute(
@@ -357,155 +406,229 @@ def already_ingested(conn, ticker: str, year: int, quarter: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Main ingestion
+# DB reset  (called when --fresh flag is passed)
+# ---------------------------------------------------------------------------
+def reset_db(conn):
+    """
+    Wipe all ingested data and reset sequences.
+    Equivalent to: TRUNCATE transcript_embeddings, transcript_summary RESTART IDENTITY
+    Also deletes the saved BERTopic model so it is refit from scratch.
+    """
+    cur = conn.cursor()
+    log.warning("Resetting database — all existing chunks and summaries will be deleted.")
+    cur.execute("TRUNCATE transcript_embeddings, transcript_summary RESTART IDENTITY;")
+    conn.commit()
+    cur.close()
+    log.info("Database cleared.")
+
+    if BERTOPIC_DIR.exists():
+        import shutil
+        shutil.rmtree(BERTOPIC_DIR)
+        log.info("BERTopic model directory deleted.")
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
 def main():
-    log.info("Loading CSV from %s …", CSV_PATH)
+    import argparse
+    parser = argparse.ArgumentParser(description="Canadian market earnings ingestion")
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Wipe the database and BERTopic model before ingesting. "
+             "Use this when re-ingesting from scratch or after changing "
+             "topic model parameters.",
+    )
+    args = parser.parse_args()
+
+    log.info("Loading CSV from %s ...", CSV_PATH)
     df = pd.read_csv(CSV_PATH)
     df["transcript"] = df["transcript"].fillna("")
 
-    # --- parse year/quarter
-    log.info("Extracting year / quarter …")
-    df[["year", "quarter"]] = df.apply(
-        lambda r: pd.Series(extract_year_quarter(r)), axis=1
-    )
+    log.info("Extracting year / quarter ...")
+    df[["year", "quarter"]] = df.apply(lambda r: pd.Series(extract_year_quarter(r)), axis=1)
     df["sector"] = df["ticker"].map(SECTOR_MAP).fillna("Other")
 
-    # --- Corpus-level topic model (use full transcripts)
-    vectorizer, tfidf_transformer, lda, doc_topic_matrix = build_topic_model(
-        df["transcript"].tolist()
-    )
-
-    # --- Models
-    sentiment_analyzer = build_sentiment_analyzer()
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP
-    )
-
-    # --- DB
+    # Connect early so we can reset before Phase 1 if requested
     conn = get_conn()
     setup_db(conn)
-    cur = conn.cursor()
+
+    if args.fresh:
+        reset_db(conn)
+
+    conn.close()   # will re-open in Phase 3 per-transcript
+
+    sentiment_analyzer = build_sentiment_analyzer()
+    splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
+
+    # -------------------------------------------------------------------------
+    # Phase 1: split + embed ALL chunks across all transcripts.
+    # BERTopic must see the full corpus to cluster globally.
+    # We also pre-compute all Ollama embeddings so BERTopic can reuse them.
+    # -------------------------------------------------------------------------
+    log.info("Phase 1 — splitting and embedding all chunks ...")
+    all_chunks: list[dict] = []
+
+    for df_idx, row in df.iterrows():
+        ticker  = row["ticker"]
+        year    = int(row["year"])
+        quarter = row["quarter"]
+        sector  = row["sector"]
+        transcript = clean_transcript(row["transcript"])
+        spk_chunks = split_with_speakers(transcript, splitter)
+
+        for c_idx, (speaker, chunk_text) in enumerate(spk_chunks):
+            if not chunk_text.strip():
+                continue
+            sentiment = score_sentiment(sentiment_analyzer, chunk_text)
+            embedding = embed(chunk_text)
+            if embedding is None:
+                log.warning("No embedding for %s %s %s chunk %d — skipping", ticker, year, quarter, c_idx)
+                continue
+            all_chunks.append({
+                "df_idx":    df_idx,
+                "ticker":    ticker,
+                "year":      year,
+                "quarter":   quarter,
+                "sector":    sector,
+                "speaker":   speaker,
+                "chunk_idx": c_idx,
+                "text":      chunk_text,
+                "sentiment": sentiment,
+                "embedding": embedding,
+            })
+
+    log.info("Phase 1 complete — %d total chunks.", len(all_chunks))
+
+    # -------------------------------------------------------------------------
+    # Phase 2: fit BERTopic on full chunk corpus (reusing embeddings)
+    # -------------------------------------------------------------------------
+    chunk_texts      = [c["text"] for c in all_chunks]
+    chunk_embeddings = np.array([c["embedding"] for c in all_chunks], dtype=np.float32)
+
+    _, chunk_topics, chunk_probs = load_or_fit_bertopic(chunk_texts, chunk_embeddings)
+
+    n_topics = max((k for k in TOPIC_LABELS if k != -1), default=0) + 1
+
+    # Attach topic results to chunk dicts
+    for i, chunk in enumerate(all_chunks):
+        tid   = int(chunk_topics[i])
+        probs = chunk_probs[i] if chunk_probs is not None else []
+        chunk["topic_id"]    = tid
+        chunk["topic_label"] = TOPIC_LABELS.get(tid, f"topic_{tid}")
+
+        if len(probs) > 0:
+            prob_arr    = np.array(probs)
+            top_indices = prob_arr.argsort()[-5:][::-1]
+            dist_dict   = {
+                str(int(idx)): round(float(prob_arr[idx]), 4)
+                for idx in top_indices
+                if prob_arr[idx] > 0.001
+            }
+        else:
+            dist_dict = {str(tid): 1.0}
+        chunk["topic_dist_json"] = json.dumps(dist_dict)
+
+    # -------------------------------------------------------------------------
+    # Phase 3: write to DB
+    # -------------------------------------------------------------------------
+    conn = get_conn()
+    cur  = conn.cursor()
+
+    transcript_groups: dict[tuple, list[dict]] = defaultdict(list)
+    for chunk in all_chunks:
+        key = (chunk["df_idx"], chunk["ticker"], chunk["year"], chunk["quarter"], chunk["sector"])
+        transcript_groups[key].append(chunk)
 
     total_chunks = 0
-    skipped = 0
+    skipped      = 0
 
-    for idx, row in df.iterrows():
-        ticker = row["ticker"]
-        year = int(row["year"])
-        quarter = row["quarter"]
-        sector = row["sector"]
+    for (df_idx, ticker, year, quarter, sector), chunks in transcript_groups.items():
 
         if already_ingested(conn, ticker, year, quarter):
             log.info("Skipping %s %s %s (already ingested)", ticker, year, quarter)
             skipped += 1
             continue
 
-        log.info("Processing %s %s %s …", ticker, year, quarter)
+        # Transcript-level topic vector = mean of non-outlier chunk prob vectors
+        prob_rows = []
+        for i, chunk in enumerate(chunks):
+            global_i = all_chunks.index(chunk)
+            probs = chunk_probs[global_i] if chunk_probs is not None else []
+            if len(probs) > 0 and chunk["topic_id"] != -1:
+                vec = np.zeros(n_topics)
+                for idx, p in enumerate(probs):
+                    if idx < n_topics:
+                        vec[idx] = p
+                prob_rows.append(vec)
 
-        transcript = row["transcript"]
+        if prob_rows:
+            topic_vec    = np.mean(prob_rows, axis=0).tolist()
+            dominant_tid = int(np.argmax(topic_vec))
+        else:
+            topic_vec    = [0.0] * max(n_topics, 1)
+            dominant_tid = -1
+        dominant_label = TOPIC_LABELS.get(dominant_tid, f"topic_{dominant_tid}")
 
-        # --- Transcript-level topic vector (from doc_topic_matrix)
-        topic_vec = doc_topic_matrix[idx].tolist()
-        dominant_topic = int(np.argmax(topic_vec))
-        dominant_label = TOPIC_LABELS.get(dominant_topic, f"topic_{dominant_topic}")
-
-        # --- Speaker-aware chunk splitting
-        speaker_chunks = split_with_speakers(transcript, splitter)
-
-        chunk_sentiments = []
-        for chunk_idx, (speaker, chunk_text) in enumerate(speaker_chunks):
-            if not chunk_text.strip():
-                continue
-
-            sentiment = score_sentiment(sentiment_analyzer, chunk_text)
-            chunk_sentiments.append(sentiment)
-
-            # Per-chunk topic distribution (transform this chunk alone)
+        # Insert chunks
+        for chunk in chunks:
             try:
-                chunk_topic_dist = transform_text(chunk_text, vectorizer, tfidf_transformer, lda)
-                chunk_topic_id = int(np.argmax(chunk_topic_dist))
-                chunk_topic_label = TOPIC_LABELS.get(chunk_topic_id, f"topic_{chunk_topic_id}")
-                topic_dist_json = json.dumps(
-                    {str(i): round(v, 4) for i, v in enumerate(chunk_topic_dist)}
-                )
-            except Exception as exc:
-                log.warning("Topic for chunk failed: %s", exc)
-                chunk_topic_id = dominant_topic
-                chunk_topic_label = dominant_label
-                topic_dist_json = "{}"
-
-            embedding = embed(chunk_text)
-            if embedding is None:
-                log.warning("Skipping chunk (no embedding): %s %s %s #%d", ticker, year, quarter, chunk_idx)
-                continue
-
-            try:
-                cur.execute(
-                    """
+                cur.execute("""
                     INSERT INTO transcript_embeddings
                       (ticker, year, quarter, sector, speaker, chunk_index,
                        content, sentiment_score, topic_id, dominant_topic_label,
                        topic_distribution, embedding)
                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     """,
-                    (
-                        ticker, year, quarter, sector,
-                        speaker, chunk_idx,
-                        chunk_text, sentiment,
-                        chunk_topic_id, chunk_topic_label,
-                        topic_dist_json,
-                        embedding,
-                    ),
+                    (ticker, year, quarter, sector,
+                     chunk["speaker"], chunk["chunk_idx"],
+                     chunk["text"],    chunk["sentiment"],
+                     chunk["topic_id"], chunk["topic_label"],
+                     chunk["topic_dist_json"], chunk["embedding"]),
                 )
                 total_chunks += 1
             except Exception as exc:
-                log.error("DB insert failed for %s %s %s chunk %d: %s", ticker, year, quarter, chunk_idx, exc)
+                log.error("Chunk insert failed: %s", exc)
                 conn.rollback()
                 continue
 
-        # --- Transcript summary row
-        avg_sent = float(np.mean(chunk_sentiments)) if chunk_sentiments else 0.0
-        std_sent = float(np.std(chunk_sentiments)) if chunk_sentiments else 0.0
+        # Insert summary
+        sentiments = [c["sentiment"] for c in chunks]
+        avg_sent   = float(np.mean(sentiments))
+        std_sent   = float(np.std(sentiments))
+        transcript_len = len(df.loc[df_idx, "transcript"])
+
         try:
-            cur.execute(
-                """
+            cur.execute("""
                 INSERT INTO transcript_summary
                   (ticker, year, quarter, sector, avg_sentiment, sentiment_std,
                    dominant_topic, dominant_topic_label, topic_vector,
                    transcript_len, chunk_count)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT (ticker, year, quarter) DO UPDATE SET
-                  avg_sentiment       = EXCLUDED.avg_sentiment,
-                  sentiment_std       = EXCLUDED.sentiment_std,
-                  dominant_topic      = EXCLUDED.dominant_topic,
-                  dominant_topic_label= EXCLUDED.dominant_topic_label,
-                  topic_vector        = EXCLUDED.topic_vector,
-                  chunk_count         = EXCLUDED.chunk_count
+                  avg_sentiment        = EXCLUDED.avg_sentiment,
+                  sentiment_std        = EXCLUDED.sentiment_std,
+                  dominant_topic       = EXCLUDED.dominant_topic,
+                  dominant_topic_label = EXCLUDED.dominant_topic_label,
+                  topic_vector         = EXCLUDED.topic_vector,
+                  chunk_count          = EXCLUDED.chunk_count
                 """,
-                (
-                    ticker, year, quarter, sector,
-                    avg_sent, std_sent,
-                    dominant_topic, dominant_label,
-                    topic_vec,
-                    len(transcript),
-                    len(speaker_chunks),
-                ),
+                (ticker, year, quarter, sector,
+                 avg_sent, std_sent,
+                 dominant_tid, dominant_label,
+                 topic_vec, transcript_len, len(chunks)),
             )
             conn.commit()
-            log.info(
-                "  ✓ %s %s %s — %d chunks, avg_sentiment=%.3f, topic=%s",
-                ticker, year, quarter, len(speaker_chunks), avg_sent, dominant_label,
-            )
+            log.info("  ✓ %s %s %s — %d chunks, avg_sentiment=%.3f, topic=T%d [%s]",
+                     ticker, year, quarter, len(chunks), avg_sent, dominant_tid, dominant_label)
         except Exception as exc:
             log.error("Summary insert failed: %s", exc)
             conn.rollback()
 
     cur.close()
     conn.close()
-    log.info(
-        "Done. Ingested %d chunks across %d transcripts (%d skipped).",
-        total_chunks, len(df) - skipped, skipped,
-    )
+    log.info("Done. %d chunks written, %d transcripts skipped.", total_chunks, skipped)
 
 
 if __name__ == "__main__":

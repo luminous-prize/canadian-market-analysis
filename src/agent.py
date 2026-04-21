@@ -1,28 +1,3 @@
-"""
-agent.py — Agentic RAG for Canadian Market Earnings Analysis
-======================================================================
-Graph topology:
-
-  [router]
-      │
-      ├─ SIMPLE_RAG     → [rag_tool]   → [grade_docs] ─┐
-      │                                                  │ (sufficient)
-      ├─ TREND          → [quant_tool] → [rag_tool]   ──┤
-      │                                                  ↓
-      ├─ COMPARISON     → [compare_tool] → [rag_tool] → [generate]
-      │                                                  │
-      └─ SENTIMENT      → [sentiment_tool] → [generate]─┘
-                                                         │
-                                          ┌──────────────┘
-                                          │  (hallucination check)
-                                     [hallucination_grader]
-                                          │
-                              ┌───────────┴───────────┐
-                           PASS                      FAIL (max 2 retries)
-                              │                         │
-                           [END]                  [rag_tool] (re-query)
-"""
-
 import os
 import re
 import json
@@ -39,7 +14,9 @@ from langgraph.graph import StateGraph, END
 load_dotenv()
 log = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------------
 # LLM
+# ---------------------------------------------------------------------------
 llm = ChatOpenAI(
     model="anthropic/claude-sonnet-4-5",
     openai_api_key=os.getenv("OPENROUTER_API_KEY"),
@@ -49,7 +26,9 @@ llm = ChatOpenAI(
 
 EMBEDDING_MODEL = "nomic-embed-text"
 
+# ---------------------------------------------------------------------------
 # State
+# ---------------------------------------------------------------------------
 class AgentState(TypedDict):
     # ---- inputs (set by API caller) ----
     question:           str
@@ -78,7 +57,9 @@ class AgentState(TypedDict):
     sources:            List[str]           # brief source metadata for citations
 
 
+# ---------------------------------------------------------------------------
 # DB helpers
+# ---------------------------------------------------------------------------
 def get_db():
     conn = psycopg2.connect(
         host=os.getenv("DB_HOST", "localhost"),
@@ -95,8 +76,14 @@ def embed(text: str) -> list:
     return ollama.embeddings(model=EMBEDDING_MODEL, prompt=text)["embedding"]
 
 
+# ---------------------------------------------------------------------------
 # Node 1 — Router
 # Parses intent AND extracts structured metadata from free-form question
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Node 1 — Router
+# Parses intent AND extracts structured metadata from free-form question
+# ---------------------------------------------------------------------------
 KNOWN_TICKERS = [
     "RY","TD","BNS","ENB","SU","CNQ","CP","BCE","SHOP","NTR","TRP","WCN","FTS",
     "BMO","CM","NA","CN","T",
@@ -223,8 +210,10 @@ Reply with ONLY the label, nothing else."""
     }
 
 
+# ---------------------------------------------------------------------------
 # Node 2 — RAG tool
 # Vector search with optional ticker / period / speaker filters
+# ---------------------------------------------------------------------------
 def rag_tool(state: AgentState) -> dict:
     query = state.get("reformulated_q") or state["question"]
     tickers  = state.get("tickers", [])
@@ -236,11 +225,20 @@ def rag_tool(state: AgentState) -> dict:
     conn  = get_db()
     cur   = conn.cursor()
 
-    # Build filter clauses
+    # Build filter clauses — reuse the same sector-aware helper
     where, params, _ = _build_sentiment_filters(tickers, years, quarters, question)
 
-    # Prefer management chunks; fall back to all if too few results
-    for mgmt_filter in ("AND speaker IS NOT NULL", ""):
+    # Prefer management chunks; fall back to all if too few results.
+    # The speaker filter must use WHERE if no prior WHERE exists, AND otherwise.
+    for include_speaker in (True, False):
+        if include_speaker:
+            if where:
+                mgmt_filter = "AND speaker IS NOT NULL"
+            else:
+                mgmt_filter = "WHERE speaker IS NOT NULL"
+        else:
+            mgmt_filter = ""
+
         sql = f"""
             SELECT content, ticker, year, quarter, speaker, sentiment_score,
                    dominant_topic_label
@@ -266,8 +264,10 @@ def rag_tool(state: AgentState) -> dict:
     return {"context_chunks": chunks, "sources": sources}
 
 
+# ---------------------------------------------------------------------------
 # Node 3 — Retrieval quality grader
 # Checks whether the retrieved chunks actually answer the question
+# ---------------------------------------------------------------------------
 def grade_docs(state: AgentState) -> dict:
     if not state["context_chunks"]:
         return {"retrieval_quality": "INSUFFICIENT"}
@@ -289,7 +289,9 @@ Reply with only: SUFFICIENT or INSUFFICIENT"""
     return {"retrieval_quality": verdict}
 
 
+# ---------------------------------------------------------------------------
 # Node 4 — Query reformulator  (called when grade_docs → INSUFFICIENT)
+# ---------------------------------------------------------------------------
 def reformulate_node(state: AgentState) -> dict:
     prompt = f"""The initial retrieval for this question returned poor results.
 Rewrite the question to be more specific and keyword-rich for a vector search
@@ -307,8 +309,10 @@ Rewritten question (one sentence, no preamble):"""
     }
 
 
+# ---------------------------------------------------------------------------
 # Node 5 — Quant tool
 # Pulls pre-aggregated sentiment + topic trend from transcript_summary
+# ---------------------------------------------------------------------------
 def quant_tool(state: AgentState) -> dict:
     tickers  = state.get("tickers", [])
     years    = state.get("years", [])
@@ -352,13 +356,16 @@ def quant_tool(state: AgentState) -> dict:
     return {"quant_stats": "\n".join(lines)}
 
 
+# ---------------------------------------------------------------------------
 # Node 6 — Sentiment deep-dive tool
 # Adds intra-call sentiment arc: first-half vs second-half of call
 # (Q&A tends to be more cautious — this surfaces that delta)
+# ---------------------------------------------------------------------------
+
 # Maps question phrases to sector column values stored in the DB
 SECTOR_PHRASE_MAP = {
     "bank": "Banking", "banks": "Banking", "canadian bank": "Banking",
-    "energy": None,   # covers both energy sectors
+    "energy": None,   # covers both energy sectors — handled specially below
     "tech": "Technology", "technology": "Technology",
     "telecom": "Telecom", "utility": "Utilities", "utilities": "Utilities",
     "railway": "Transportation", "rail": "Transportation",
@@ -454,6 +461,7 @@ def sentiment_tool(state: AgentState) -> dict:
     """, params)
     ticker_agg = cur.fetchall()
 
+    # Dominant topic per ticker (run before closing cursor)
     cur.execute(f"""
         SELECT ticker, dominant_topic_label, COUNT(*) as cnt
         FROM transcript_embeddings
@@ -514,14 +522,16 @@ def sentiment_tool(state: AgentState) -> dict:
     return {"sentiment_data": "\n".join(lines)}
 
 
+# ---------------------------------------------------------------------------
 # Node 7 — Comparison tool
 # Side-by-side SQL pull for multi-ticker questions
+# ---------------------------------------------------------------------------
 def compare_tool(state: AgentState) -> dict:
     tickers = state.get("tickers", [])
     years   = state.get("years", [])
 
     if len(tickers) < 2:
-        # Single ticker comparison across time is valid
+        # Single ticker comparison across time is still valid
         if not tickers:
             return {"comparison_data": "Need at least one ticker for comparison."}
 
@@ -566,8 +576,10 @@ def compare_tool(state: AgentState) -> dict:
     return {"comparison_data": "\n".join(lines)}
 
 
+# ---------------------------------------------------------------------------
 # Node 8 — Generator
 # Synthesises final answer from all available evidence
+# ---------------------------------------------------------------------------
 def generator_node(state: AgentState) -> dict:
     # Build context block — only include non-empty sections
     sections = []
@@ -627,8 +639,10 @@ FORMAT: plain prose. Use a short markdown table only for side-by-side comparison
     return {"final_answer": response.content}
 
 
+# ---------------------------------------------------------------------------
 # Node 9 — Hallucination grader
 # Checks that the final answer is grounded in the retrieved evidence
+# ---------------------------------------------------------------------------
 def hallucination_grader(state: AgentState) -> dict:
     if state.get("retry_count", 0) >= 2:
         # Don't loop forever
@@ -651,7 +665,9 @@ Reply with only: PASS (answer is grounded) or FAIL (answer contains unsupported 
     return {"hallucination_flag": verdict}
 
 
+# ---------------------------------------------------------------------------
 # Routing functions (conditional edges)
+# ---------------------------------------------------------------------------
 def route_by_intent(state: AgentState) -> str:
     intent = state.get("intent", "SIMPLE_RAG")
     if intent == "COMPARISON":
@@ -675,7 +691,9 @@ def route_after_hallucination(state: AgentState) -> str:
     return "end"
 
 
+# ---------------------------------------------------------------------------
 # Graph assembly
+# ---------------------------------------------------------------------------
 workflow = StateGraph(AgentState)
 
 workflow.add_node("router",       router_node)
@@ -704,7 +722,7 @@ workflow.add_conditional_edges(
 
 # all stats tools feed into rag_tool for textual grounding
 workflow.add_edge("quant_tool",     "rag_tool")
-workflow.add_edge("sentiment_tool", "generate")
+workflow.add_edge("sentiment_tool", "generate")   # sentiment has enough context alone
 workflow.add_edge("compare_tool",   "rag_tool")
 
 # rag → grade → conditional
@@ -736,6 +754,7 @@ workflow.add_conditional_edges(
 
 app = workflow.compile()
 
+# Save graph diagram on import (optional — requires graphviz)
 try:
     with open("graph.png", "wb") as f:
         f.write(app.get_graph().draw_mermaid_png())
